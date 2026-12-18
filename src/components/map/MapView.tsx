@@ -26,9 +26,10 @@ import {
   type AtmospherePreset,
 } from './atmosphere';
 import { useStreetscape } from './useStreetscape';
+import { useHarbour } from './useHarbour';
 import type { ViewportBounds } from './ground';
 import { useTransit } from './useTransit';
-import { buildingHeightFt, buildingRing } from '@/lib/floor-bands';
+import { buildingHeightFt, buildingRing, floorHeightFt, FT_TO_M } from '@/lib/floor-bands';
 import { composeSnapshot, downloadSnapshot, SNAPSHOT_SIDE } from '@/lib/stack-snapshot';
 import type { Landlord } from '@/types';
 import { MODE_LABEL, metersBetween, walkMinutes, type TransitStop } from '@/lib/transit';
@@ -54,6 +55,11 @@ import SpacePopup from './SpacePopup';
 import DraggableCard from './DraggableCard';
 import TenantPopup from './TenantPopup';
 import { useVisibleBuildings } from './useVisibleBuildings';
+import { useExplore } from '../explore/useExplore';
+import { useWalk } from '../explore/useWalk';
+import { useFreeCam } from '../explore/useFreeCam';
+import SpaceHud from '../explore/SpaceHud';
+import FreeLabels from '../explore/FreeLabels';
 
 const DEFAULT_CENTER: [number, number] = [-73.98, 40.75];
 
@@ -615,6 +621,24 @@ export default function MapView() {
 
   const radius = useApp((s) => s.radius);
   const photoreal = useApp((s) => s.photoreal);
+  const mapMode = useApp((s) => s.mapMode);
+  const walking = useApp((s) => s.walking);
+  const freeLook = useApp((s) => s.freeLook);
+
+  /**
+   * The locked orbit: which building the camera is circling, and whether the
+   * rest of the city has been asked back into the shot.
+   *
+   * Local rather than in the store because it cannot outlive free look — the
+   * orbit *is* a camera state, and a persisted one would come back on a later
+   * session pointing at a building that is no longer loaded.
+   */
+  const [orbitBuildingId, setOrbitBuildingId] = useState<string | null>(null);
+  const [orbitShowCity, setOrbitShowCity] = useState(false);
+  const spaceExplore = useApp((s) => s.spaceExplore);
+  const spaceOutside = useApp((s) => s.spaceOutside);
+  const pointerLocked = useApp((s) => s.pointerLocked);
+  const standingOn = useApp((s) => s.standingOn);
   const showContext = useApp((s) => s.showContext);
   const mapTheme = useApp((s) => s.mapTheme);
   const timeOfDay = useApp((s) => s.timeOfDay);
@@ -685,13 +709,250 @@ export default function MapView() {
 
   useVisibleBuildings(map, filtered);
 
+
   // The surrounding city, so the towers that carry data stand in Manhattan
   // rather than in an empty plane.
-  const cityContext = useCityContext(map, zoom, showContext);
+  /**
+   * Where the surrounding data is loaded around.
+   *
+   * Normally the viewport, which is what every other fetch in this file uses.
+   * In free look the camera is not MapLibre's, so the viewport stops being a
+   * description of what anyone is looking at — fly two blocks and the streets,
+   * the water and the surrounding city end at a line behind you. Free look
+   * reports its own position here and the fetches follow it.
+   */
+  /**
+   * The store, reachable from a browser harness.
+   *
+   * `window.__explore` already exposes the scene for the same reason: the
+   * checks in `scripts/verify-*.mjs` assert on state and pixels rather than on
+   * the presence of a control, and some of that state — which space is being
+   * explored, which floor — has no pixel of its own. It is a read/write handle
+   * to a store the page already holds, so it grants a harness nothing a user
+   * could not do with the buttons.
+   */
+  useEffect(() => {
+    (window as unknown as { __app?: typeof useApp }).__app = useApp;
+    return () => {
+      delete (window as unknown as { __app?: typeof useApp }).__app;
+    };
+  }, []);
+
+  const [freeFocus, setFreeFocus] = useState<[number, number] | null>(null);
+  useEffect(() => {
+    if (!freeLook) setFreeFocus(null);
+  }, [freeLook]);
+
+  const cityContext = useCityContext(map, zoom, showContext, freeFocus);
   // Our own ground plane — always on (streets are orientation, not clutter),
   // except under photoreal imagery, which is its own ground.
-  const streetscape = useStreetscape(map, zoom, !photoreal);
+  const streetscape = useStreetscape(map, zoom, !photoreal, freeFocus);
+  /**
+   * Water beyond the viewport, so the island has a horizon rather than an edge.
+   * Explore mode only: the flat map's own water layer already covers what it
+   * can see, and this is 3-D geometry.
+   */
+  const harbour = useHarbour(mapMode === 'explore');
   const { stops: allTransitStops, error: transitError } = useTransit(map, zoom, showTransit);
+
+  /**
+   * Explore mode's three.js scene.
+   *
+   * The anchor is the origin of the scene's metric frame and is fixed for the
+   * life of the layer, so it is the configured map centre rather than wherever
+   * the camera happens to be — a frame that moved would move every vertex in
+   * the city with it.
+   */
+  const exploreAnchor = useMemo(
+    () => parseCenter(process.env.NEXT_PUBLIC_MAP_CENTER),
+    [],
+  );
+
+  /**
+   * One floor plate, whichever way it was entered.
+   *
+   * "Stand on floor 14" from a space card and "explore this space" are the
+   * same geometry — the building's own cross-section at that elevation — so
+   * they share the one builder rather than each having their own idea of where
+   * the floor is. What differs is the camera that stands on it.
+   */
+  const insideTarget = useMemo(
+    () =>
+      spaceExplore
+        ? { buildingId: spaceExplore.buildingId, floorNumber: spaceExplore.floorNumber }
+        : standingOn,
+    [spaceExplore, standingOn],
+  );
+  const explore = useExplore(map, mapMode === 'explore', filtered, atmosphere, exploreAnchor, mapTheme, {
+    kinds: occupancyKinds,
+    selectedSpaceId,
+    colorOverrides,
+  }, showContext ? cityContext : [], insideTarget, streetscape, harbour);
+
+  /**
+   * The first-person walk.
+   *
+   * It drives MapLibre's own camera, so the basemap, deck.gl's bands and the
+   * three.js city all move together — see `useWalk`. Nothing about it is
+   * reachable with Explore off.
+   */
+  useWalk(
+    map,
+    mapMode === 'explore' && walking,
+    explore.layer?.localFrame ?? null,
+    explore.obstacles,
+    explore.inside,
+  );
+
+  /**
+   * Free look, which drives a camera of its own rather than MapLibre's.
+   *
+   * The only way to look above the horizon — MapLibre's pitch stops at 85
+   * degrees and 90 is level. See `useFreeCam` for what that costs.
+   */
+  /**
+   * What a click in free look means.
+   *
+   * deck.gl is switched off while free look is on, so this is where picking
+   * happens instead: `pickAt` raycasts the massing three.js drew and returns a
+   * building and the elevation that was hit. The elevation is turned into a
+   * floor with exactly the arithmetic the bands use — `floorHeightFt` — so
+   * clicking the Goldenrod stripe you can see lands on the availability that
+   * stripe was drawn for, rather than near it.
+   *
+   * Hitting a floor that carries an availability takes you inside it. That is
+   * the whole point of the mode: the shortest path from "that tower has
+   * something on 23" to standing in it looking out.
+   */
+  const onFreePick = useCallback(
+    (buildingId: string, z: number) => {
+      const building = buildings.find((b) => b.id === buildingId);
+      const state = useApp.getState();
+      if (!building) return;
+
+      const { height: floorFt } = floorHeightFt(building);
+      const storeyM = Math.max(2.4, floorFt * FT_TO_M);
+      const floor = Math.max(1, Math.floor(z / storeyM) + 1);
+
+      // The availability that actually covers the floor that was hit, not
+      // merely one somewhere in the building.
+      // Exactly the floor, then the nearest one within a couple of storeys:
+      // a click near the top of a band is still a click on that band, and the
+      // massing's own storey height is an estimate to within a foot or so.
+      const onFloor = building.spaces.filter((sp) => (sp.floor_number ?? 0) > 0);
+      const space =
+        onFloor.find((sp) => sp.floor_number === floor) ??
+        onFloor
+          .slice()
+          .sort(
+            (a, b) =>
+              Math.abs((a.floor_number ?? 0) - floor) -
+              Math.abs((b.floor_number ?? 0) - floor),
+          )
+          .find((sp) => Math.abs((sp.floor_number ?? 0) - floor) <= 2);
+
+      /**
+       * A click opens the card. It does not teleport you into the room.
+       *
+       * Going straight inside was the first design and it is too much: you
+       * click a stripe to find out what it is, and being dropped onto the 23rd
+       * floor before you have read the rent is disorienting and hard to undo.
+       * The card is the same one the flat map opens, and it carries **Explore
+       * this space** — so going in is still one more click, and it is a click
+       * you meant.
+       *
+       * The pointer is handed back at the same time, because a card you cannot
+       * reach with the mouse is a card that is not there.
+       */
+      if (document.pointerLockElement) document.exitPointerLock?.();
+
+      /**
+       * The click also locks the camera onto the building and starts it
+       * circling — see `orbit.ts`.
+       *
+       * Setting it on every pick rather than only on the first is what makes
+       * clicking a floor *while already orbiting* a no-op for the camera: it
+       * is the same building id, so the running orbit is left alone and only
+       * the card changes. Clicking a different building re-frames onto that
+       * one, which is the same gesture meaning the same thing.
+       */
+      setOrbitBuildingId(buildingId);
+
+      if (state.selectedBuildingId !== buildingId) state.selectBuilding(buildingId);
+      const canvas = map?.getCanvas();
+      const rect = canvas?.getBoundingClientRect();
+      const at = {
+        x: (rect?.left ?? 0) + (rect?.width ?? 0) / 2,
+        y: (rect?.top ?? 0) + (rect?.height ?? 0) / 2,
+      };
+
+      if (space) {
+        state.selectSpace(space.id);
+        state.openPopup({ kind: 'space', buildingId, recordId: space.id, ...at });
+        return;
+      }
+      state.openPopup({ kind: 'space', buildingId, recordId: null, ...at });
+    },
+    [buildings, map],
+  );
+
+  /**
+   * The subject, measured off the geometry actually on screen.
+   *
+   * Recomputed when the building changes rather than every render: the
+   * bounding box is stable for the life of the mesh, and a new object identity
+   * every frame would restart the orbit on every frame.
+   */
+  const orbitSubject = useMemo(
+    () => (orbitBuildingId ? explore.layer?.orbitSubject(orbitBuildingId) ?? null : null),
+    [orbitBuildingId, explore.layer],
+  );
+
+  /**
+   * The city goes away while the orbit runs, and comes back on request.
+   *
+   * Hiding it is the default because a tower crossing in front of the subject
+   * on every revolution is precisely what ruins the shot — but it is *the
+   * city*, so there is always a way to have it back without leaving the orbit.
+   */
+  useEffect(() => {
+    const layer = explore.layer;
+    if (!layer) return;
+    layer.setSoloBuilding(orbitBuildingId && !orbitShowCity ? orbitBuildingId : null);
+  }, [explore.layer, orbitBuildingId, orbitShowCity]);
+
+  // Leaving free look ends the orbit; there is no camera left to drive it.
+  useEffect(() => {
+    if (!freeLook) {
+      setOrbitBuildingId(null);
+      setOrbitShowCity(false);
+    }
+  }, [freeLook]);
+
+  const freeCamOptions = useMemo(
+    () => ({
+      confine: spaceExplore ? explore.inside : null,
+      outside: spaceOutside,
+      onPick: onFreePick,
+      onRegion: (lng: number, lat: number) => setFreeFocus([lng, lat]),
+      /**
+       * Suspended rather than cleared while a space is being explored, so that
+       * stepping back outside resumes the same locked shot of the same
+       * building instead of dropping you into free look somewhere new.
+       */
+      orbit: spaceExplore ? null : orbitSubject,
+    }),
+    [spaceExplore, spaceOutside, explore.inside, onFreePick, orbitSubject],
+  );
+
+  const freeCam = useFreeCam(
+    map,
+    explore.layer ?? null,
+    mapMode === 'explore' && freeLook,
+    explore.layer?.localFrame ?? null,
+    freeCamOptions,
+  );
+
 
   // An empty mode list means "all of them", so the map is useful before
   // anyone touches a filter.
@@ -1229,6 +1490,17 @@ export default function MapView() {
             .openPopup({ kind: 'tenant', buildingId, recordId: tenantId, x: p.x, y: p.y });
         },
         occupancyKinds,
+        explore: mapMode === 'explore',
+        /**
+         * deck.gl draws nothing at all during free look.
+         *
+         * Its layers are projected with MapLibre's camera, which is no longer
+         * the camera the frame is being drawn from, so a name-plate would sit
+         * over open sky several blocks from the tower it belongs to. Off is
+         * strictly better than wrong; the bands are three.js geometry now, so
+         * nothing that matters goes with it.
+         */
+        freeLook: mapMode === 'explore' && freeLook,
         onHover: (id) => useApp.getState().setHovered(id),
         photorealLayer: activePhotorealLayer,
       }),
@@ -1246,6 +1518,11 @@ export default function MapView() {
     streetscape,
     view,
     photoreal,
+    mapMode,
+    freeLook,
+    // The surveyed massing decides where a band's collar sits, and deck.gl's
+    // copy of the bands is what a click resolves against.
+    explore.lod2Ready,
     activePhotorealLayer,
     photorealDrawn,
     showContext,
@@ -1486,11 +1763,48 @@ export default function MapView() {
             a legend underneath it is not hidden, it is half-hidden — which
             looks like a bug. It comes back when the panel is minimised. */}
         {!compareOpen && <MapLegend />}
+        {mapMode === 'explore' && spaceExplore ? <SpaceHud /> : null}
+        {/* Name-plates while free look owns the camera. deck.gl's are switched
+            off because they would be drawn from a camera this frame was not
+            rendered with — see `FreeLabels`. */}
+        <FreeLabels
+          map={map}
+          layer={explore.layer ?? null}
+          buildings={filtered}
+          // The same toggle the flat map obeys. Free look drawing stations the
+          // toolbar says are off would be its own kind of wrong.
+          transit={showTransit ? transitStops : []}
+          active={mapMode === 'explore' && freeLook && !spaceExplore}
+        />
         <RadiusControl />
         <ResetView
           map={map}
           home={{ pitch: HOME_PITCH, bearing: HOME_BEARING }}
+          mode={
+            spaceExplore
+              ? { label: 'Step outside the building' }
+              : mapMode === 'explore' && freeLook
+                ? { label: 'Pull back' }
+                : null
+          }
           onReset={() => {
+            /**
+             * Three different meanings, because "reset" has three.
+             *
+             * Inside a space it means leave the room — not fly to Midtown.
+             * Flying, it means pull back and level off *here*: someone who has
+             * flown down an avenue and got lost among the towers wants their
+             * bearings back, not to be sent home. Only on the flat map does it
+             * mean the opening view.
+             */
+            if (spaceExplore) {
+              useApp.getState().leaveSpace();
+              return;
+            }
+            if (mapMode === 'explore' && freeLook) {
+              freeCam.pullBack();
+              return;
+            }
             // Everything at once: the selection is what pulled the camera in,
             // so leaving it set would have the fly-to effect drag it back the
             // moment anything re-renders.
@@ -1521,7 +1835,140 @@ export default function MapView() {
             Loading photorealistic imagery…
           </div>
         )}
-        {!photoreal && zoom < BAND_ZOOM_THRESHOLD && !selectedBuildingId && buildings.length > 0 && (
+        {/* The keys, on screen, while walking.
+            A first-person camera nobody knows the controls for is a camera
+            that does not work. It sits low and quiet so it never competes
+            with a band, and it goes away the moment you stop walking. */}
+        {mapMode === 'explore' && walking && (
+          <div className="absolute left-1/2 bottom-4 -translate-x-1/2 rounded-full border border-hairline bg-white/95 px-3 py-1 text-[11px] font-medium text-body shadow-card">
+            <span className="font-semibold text-ink">W A S D</span> walk
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Q E</span> turn
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">R F</span> look
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Shift</span> faster
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Esc</span>{' '}
+            {standingOn ? 'back to the street' : 'back up'}
+          </div>
+        )}
+        {/* Same reasoning as the walk hint, and more necessary: free look is
+            the one view that needs the pointer captured, and a camera that
+            only responds after an unexplained click is a camera that reads as
+            broken. */}
+        {/* The crosshair.
+            While the pointer is captured there is no cursor, so this is the
+            cursor: it marks what a click will select and, just as importantly,
+            what "forward" means — flying without a fixed point to aim at is
+            the fastest way to feel seasick. Two rings rather than one dot so
+            it survives both a white facade and a dark night sky. */}
+        {/*
+          The orbit's own controls, shown only while it is running.
+          Two buttons and nothing else, because there are exactly two things
+          anybody wants while watching a building turn: the city back, and the
+          camera back.
+        */}
+        {mapMode === 'explore' && freeLook && !spaceExplore && orbitBuildingId && (
+          /*
+            Top left, not centred.
+            Centred is where the floor card opens, and a card that covers the
+            button which stops the camera is a trap: the one control you want
+            while a card is in the way is the one the card is on top of. The
+            browser harness found this by being unable to click it.
+          */
+          <div className="pointer-events-auto absolute left-6 top-32 z-50 flex flex-col items-start gap-2">
+            <button
+              type="button"
+              onClick={() => setOrbitShowCity((on) => !on)}
+              className="rounded-full border border-hairline bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-card hover:bg-white"
+            >
+              {orbitShowCity ? 'Hide the other buildings' : 'Show the other buildings'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                /**
+                 * Stop, and stay exactly where the camera is.
+                 *
+                 * Clearing the orbit is the whole of it: the free camera is
+                 * already standing at the last orbit position, so the next
+                 * frame is driven by the keyboard from that point with no
+                 * transition and no snap back to anywhere.
+                 */
+                setOrbitBuildingId(null);
+                setOrbitShowCity(false);
+              }}
+              className="rounded-full border border-goldenrod bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-card hover:bg-white"
+            >
+              Stop circling
+            </button>
+          </div>
+        )}
+        {mapMode === 'explore' && freeLook && pointerLocked && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2"
+          >
+            <div className="h-[9px] w-[9px] rounded-full border-2 border-white/90 shadow-[0_0_0_1.5px_rgba(15,23,42,0.55)]" />
+          </div>
+        )}
+        {mapMode === 'explore' && freeLook && !spaceExplore && (
+          <div className="absolute left-1/2 bottom-4 -translate-x-1/2 rounded-full border border-hairline bg-white/95 px-3 py-1 text-[11px] font-medium text-body shadow-card">
+            {pointerLocked ? (
+              <>
+                <span className="font-semibold text-ink">Move the mouse</span> to look
+                <span className="mx-1.5 text-subtle">·</span>
+                <span className="font-semibold text-ink">Click</span> what the dot is on
+              </>
+            ) : (
+              <>
+                <span className="font-semibold text-ink">Click the map</span> to take the camera
+              </>
+            )}
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">W A S D</span> fly
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Space C</span> up and down
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Shift</span> faster
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Esc</span> back
+          </div>
+        )}
+        {/* Inside a space. Different keys matter here — there is nowhere to
+            fly to and no point saying "faster" about a room — and the one
+            thing worth saying is which floor of which building you are in,
+            because from the inside every floor looks like every other. */}
+        {mapMode === 'explore' && spaceExplore && (
+          <div className="absolute left-1/2 bottom-4 -translate-x-1/2 rounded-full border border-goldenrod bg-white/95 px-3 py-1 text-[11px] font-medium text-body shadow-card">
+            <span className="font-semibold text-ink">
+              Floor {spaceExplore.floorNumber}
+              {(() => {
+                const b = buildings.find((x) => x.id === spaceExplore.buildingId);
+                return b?.address_display ? `, ${b.address_display}` : '';
+              })()}
+            </span>
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">
+              {pointerLocked ? 'Move the mouse' : 'Click the map'}
+            </span>{' '}
+            to look
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">W A S D</span> walk to the glass
+            <span className="mx-1.5 text-subtle">·</span>
+            <span className="font-semibold text-ink">Esc</span> step outside
+          </div>
+        )}
+        {/* Where you are, when you are inside a building. Without it, a broker
+            who has walked away from the window has no way to tell the 14th
+            floor from the 40th. */}
+        {mapMode === 'explore' && standingOn && (
+          <div className="absolute left-1/2 top-4 -translate-x-1/2 rounded-full border border-goldenrod bg-goldenrod px-3 py-1 text-[12px] font-bold text-midnight shadow-card">
+            Standing on floor {standingOn.floorNumber}
+          </div>
+        )}
+        {!photoreal && !walking && zoom < BAND_ZOOM_THRESHOLD && !selectedBuildingId && buildings.length > 0 && (
           <div className="absolute left-1/2 bottom-4 -translate-x-1/2 rounded-full border border-hairline bg-white/95 px-3 py-1 text-[11px] font-medium text-body shadow-card">
             {BAND_LABEL}
           </div>

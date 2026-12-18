@@ -179,6 +179,12 @@ export default function MapControls({
   snapshotBusy,
 }: MapControlsProps) {
   const photoreal = useApp((s) => s.photoreal);
+  const mapMode = useApp((s) => s.mapMode);
+  const setMapMode = useApp((s) => s.setMapMode);
+  const walking = useApp((s) => s.walking);
+  const setWalking = useApp((s) => s.setWalking);
+  const freeLook = useApp((s) => s.freeLook);
+  const setFreeLook = useApp((s) => s.setFreeLook);
   const setPhotoreal = useApp((s) => s.setPhotoreal);
   const showContext = useApp((s) => s.showContext);
   const setShowContext = useApp((s) => s.setShowContext);
@@ -507,6 +513,65 @@ export default function MapControls({
           <path d="M16 20v-6h3v6" />
         </Icon>
       </ControlButton>
+
+      {/* Explore mode: the same city, as something you move through rather
+          than look down at. It is a second mode reached by a button, never the
+          default — the flat map is the working tool and stays untouched
+          behind this. */}
+      <ControlButton
+        label={
+          mapMode === 'explore'
+            ? 'Back to the flat map'
+            : 'Explore this city in 3D'
+        }
+        hint="Turns the map into a real-time 3D Manhattan you can move through: real facades, real glass, and every available floor still lit. The flat map is one click away."
+        active={mapMode === 'explore'}
+        disabled={!map}
+        onClick={() => setMapMode(mapMode === 'explore' ? 'flat' : 'explore')}
+      >
+        {/* A tower seen in perspective, rather than the flat elevation the
+            "surrounding city" button uses. The difference between the two
+            buttons IS the difference between the two modes. */}
+        <Icon>
+          <path d="M4 9.2 12 5l8 4.2v8.4L12 22l-8-4.4z" />
+          <path d="M12 5v17" />
+          <path d="M4 9.2 12 13.5l8-4.3" />
+        </Icon>
+      </ControlButton>
+
+      {/*
+        The street-level walk button is gone.
+
+        It was the first way into Explore mode at eye level and it has been
+        superseded by free look, which does everything it did and the thing it
+        could not: MapLibre's camera stops at 85 degrees of pitch, so the walk
+        can face a facade but can never look up it. Two buttons that both mean
+        "put me on the ground", one of which cannot look at the sky, is a
+        choice nobody should have to make. The walk itself is still there —
+        `useWalk`, and "Stand on floor N" on a space card still uses it.
+      */}
+
+      {/* Free look. The only view in this product that can point above the
+          horizon: MapLibre's camera stops at 85 degrees of pitch and 90 is
+          level, so without a camera of our own the sky, the sun and the top of
+          a tower are all unreachable. Explore mode only, for the same reason
+          the walk is. */}
+      {mapMode === 'explore' && (
+        <ControlButton
+          label={freeLook ? 'Leave free look' : 'Free camera'}
+          hint="Fly anywhere and look in any direction, including straight up. Click the map to capture the mouse, then move it to look. W A S D to fly, Space and C for up and down, Shift to go faster, Escape to come back. Labels and clicking are off while it is on."
+          active={freeLook}
+          disabled={!map}
+          onClick={() => setFreeLook(!freeLook)}
+        >
+          {/* An eye with an orbit round it: looking, in every direction. */}
+          <Icon>
+            <path d="M2.6 12s3.6-5.4 9.4-5.4S21.4 12 21.4 12s-3.6 5.4-9.4 5.4S2.6 12 2.6 12z" />
+            <circle cx="12" cy="12" r="2.3" />
+            <path d="M12 2.6v1.8M12 19.6v1.8" />
+          </Icon>
+        </ControlButton>
+      )}
 
       {/* Only offered when a Google key is configured. Without one the button
           would be a dead end, and the free grey city is the honest default. */}

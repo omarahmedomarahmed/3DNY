@@ -49,6 +49,16 @@ export interface PopupWindow {
   pinned: boolean;
 }
 
+/**
+ * Which map you are looking at.
+ *
+ * `flat` is the map that exists today and it is the default and the fallback:
+ * every existing behaviour, harness and habit belongs to it. `explore` is the
+ * second mode — a real-time 3-D Manhattan you move through — reached by a
+ * button and never entered by accident.
+ */
+export type MapMode = 'flat' | 'explore';
+
 interface AppState {
   buildings: BuildingWithSpaces[];
   loading: boolean;
@@ -58,6 +68,70 @@ interface AppState {
   colorMode: ColorMode;
   /** Google photorealistic tiles instead of the free grey city massing. */
   photoreal: boolean;
+  /** Flat map, or the 3-D city you can walk through. Flat is the default. */
+  mapMode: MapMode;
+  /** First person at street level, rather than the free drone camera. */
+  walking: boolean;
+  /**
+   * The unconstrained camera: three.js's own, not MapLibre's.
+   *
+   * MapLibre's camera cannot pitch past 85 degrees, and 90 is the horizon — so
+   * on the flat map, and in every other Explore view, it is *impossible* to
+   * look above eye level. That is fine for a map and wrong for a model with a
+   * sky, a sun and eight-hundred-foot towers in it: the one thing anyone does
+   * standing at the foot of a skyscraper is look up.
+   *
+   * With this on, `ExploreLayer` computes its own projection and the camera
+   * flies and turns without limit. The cost is stated where it is paid: the
+   * basemap and deck.gl's overlay still follow MapLibre's camera, so deck.gl's
+   * layers are switched off for the duration and picking with them. It is a
+   * look-around mode, and leaving it restores everything.
+   */
+  freeLook: boolean;
+  /**
+   * The availability being explored from the inside.
+   *
+   * Building explore puts you in the city looking at the towers. Space explore
+   * puts you *in the space*, on its own floor, at its own height, free to walk
+   * to the glass and look out at the city from exactly where a tenant would.
+   * They are two different questions a broker asks — "where is this in the
+   * market" and "what is it like to be in it" — and conflating them is what
+   * makes a 3-D map a toy.
+   *
+   * Selecting another availability while this is set moves you into that one,
+   * so a shortlist can be walked end to end without going back outside.
+   */
+  spaceExplore: {
+    buildingId: string;
+    spaceId: string | null;
+    floorNumber: number;
+  } | null;
+  /**
+   * Whether free look currently owns the mouse.
+   *
+   * Drawn as a crosshair, and it has to live here rather than in the hook
+   * because the dot is chrome — `MapView` renders it, and the browser can take
+   * the capture away at any moment without asking anybody.
+   */
+  pointerLocked: boolean;
+  /**
+   * Whether space exploration has stepped out through the glass.
+   *
+   * Still the same availability and still its floor — the altitude is locked
+   * to it — but the plate is no longer a wall, so you can fly round the
+   * outside of the building at that level and back in. It answers what a floor
+   * plan cannot: what is on this side of the tower at *this* height.
+   */
+  spaceOutside: boolean;
+  /**
+   * The floor a broker has stepped onto, entered from its band.
+   *
+   * `null` means the pavement. This is the one place Explore mode goes
+   * *inside* a building, and it is reached deliberately — from an
+   * availability's own card — rather than by walking through a door that does
+   * not exist.
+   */
+  standingOn: { buildingId: string; floorNumber: number } | null;
   /**
    * Whether buildings with nothing available are drawn at all — the grey city
    * and the filtered-out massing. Off by default: the clean map is the one
@@ -141,6 +215,15 @@ interface AppState {
   resetFilters: () => void;
   setColorMode: (m: ColorMode) => void;
   setPhotoreal: (on: boolean) => void;
+  setMapMode: (m: MapMode) => void;
+  setWalking: (on: boolean) => void;
+  setFreeLook: (on: boolean) => void;
+  setPointerLocked: (on: boolean) => void;
+  setSpaceOutside: (on: boolean) => void;
+  enterSpace: (buildingId: string, spaceId: string | null, floorNumber: number) => void;
+  leaveSpace: () => void;
+  standOnFloor: (buildingId: string, floorNumber: number) => void;
+  leaveFloor: () => void;
   setShowContext: (on: boolean) => void;
   setMapTheme: (t: 'dark' | 'light') => void;
   setTimeOfDay: (t: TimeOfDay | null) => void;
@@ -189,6 +272,13 @@ export const useApp = create<AppState>((set, get) => ({
   filters: EMPTY_FILTERS,
   colorMode: 'rent',
   photoreal: false,
+  mapMode: 'flat',
+  walking: false,
+  freeLook: false,
+  spaceExplore: null,
+  pointerLocked: false,
+  spaceOutside: false,
+  standingOn: null,
   showContext: false,
   // Light. Dark was the default on the argument that these maps are shown in
   // dim rooms on projectors — true of some meetings and not of the laptop
@@ -264,6 +354,104 @@ export const useApp = create<AppState>((set, get) => ({
 
   setPhotoreal(photoreal) {
     set({ photoreal });
+  },
+
+  setMapMode(mapMode) {
+    // Explore mode draws the city itself, so Google's photorealistic mesh and
+    // it are two answers to the same question. Leaving both on gives a scene
+    // with two of every building in it, half a metre apart.
+    set(
+      mapMode === 'explore'
+        ? { mapMode, photoreal: false }
+        : {
+            mapMode,
+            walking: false,
+            freeLook: false,
+            spaceExplore: null,
+            spaceOutside: false,
+            standingOn: null,
+          },
+    );
+  },
+
+  setWalking(walking) {
+    // Walking is a thing you do inside Explore mode. Asking for it from the
+    // flat map is a reasonable thing to want and means switching modes.
+    // Walking and free look are two answers to the same question, so turning
+    // one on turns the other off rather than leaving two camera drivers
+    // fighting over `jumpTo` sixty times a second.
+    set(
+      walking
+        ? {
+            walking,
+            mapMode: 'explore' as MapMode,
+            freeLook: false,
+            spaceExplore: null,
+            spaceOutside: false,
+          }
+        : { walking, standingOn: null },
+    );
+  },
+
+  setSpaceOutside(spaceOutside) {
+    // Only meaningful inside a space; setting it anywhere else would leave a
+    // flag on that nothing clears.
+    if (get().spaceExplore) set({ spaceOutside });
+  },
+
+  setPointerLocked(pointerLocked) {
+    // Cheap guard: this fires on every capture change and a no-op set would
+    // re-render the whole map chrome for nothing.
+    if (get().pointerLocked !== pointerLocked) set({ pointerLocked });
+  },
+
+  setFreeLook(freeLook) {
+    set(
+      freeLook
+        ? { freeLook, mapMode: 'explore' as MapMode, walking: false, standingOn: null }
+        // Leaving free look leaves the space with it: a space is explored
+        // *with* the free camera, and there is no other camera that can stand
+        // inside a floor plate and look out of it.
+        : { freeLook, spaceExplore: null, spaceOutside: false },
+    );
+  },
+
+  enterSpace(buildingId, spaceId, floorNumber) {
+    // Entering a space IS free look, in Explore mode, on that floor. Setting
+    // all of it in one update rather than expecting three callers to remember
+    // the other two.
+    set({
+      spaceExplore: { buildingId, spaceId, floorNumber },
+      spaceOutside: false,
+      mapMode: 'explore' as MapMode,
+      freeLook: true,
+      walking: false,
+      standingOn: null,
+      selectedBuildingId: buildingId,
+      ...(spaceId ? { selectedSpaceId: spaceId } : {}),
+    });
+  },
+
+  leaveSpace() {
+    // Back outside, still in free look — you came in from the city and that is
+    // where stepping out of a room puts you.
+    set({ spaceExplore: null, spaceOutside: false });
+  },
+
+  standOnFloor(buildingId, floorNumber) {
+    // Stepping onto a floor IS walking, in Explore mode. Anything else would
+    // mean a broker clicking "stand here" and watching the drone camera not
+    // move.
+    set({
+      standingOn: { buildingId, floorNumber },
+      walking: true,
+      freeLook: false,
+      mapMode: 'explore',
+    });
+  },
+
+  leaveFloor() {
+    set({ standingOn: null });
   },
 
   setShowContext(showContext) {
