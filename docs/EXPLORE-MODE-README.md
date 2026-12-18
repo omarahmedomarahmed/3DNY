@@ -129,8 +129,12 @@ band lands on the 14th floor or somewhere near it.
 
 ## The surveyed massing
 
-`public/lod2/massing.json` is **gitignored and regenerated in about twenty
-seconds**:
+`public/lod2/massing.json` is **committed**, because the Vercel build does not
+generate it and without it every tower on the live site, the Empire State
+Building included, falls back to generic steps. It covers the app's buildings
+and the 514-building office list. Eight are left out on purpose
+(`omittedOutdated`): the 2014 survey shows an older, smaller building there.
+Regenerate after adding buildings, then remove those eight again:
 
 ```
 npx tsx scripts/fetch-lod2-massing.ts
